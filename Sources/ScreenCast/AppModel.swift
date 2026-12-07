@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import CoreWLAN
 import ScreenCaptureKit
 
@@ -151,6 +152,8 @@ final class AppModel: ObservableObject {
     private var activeStreamer: ScreenStreamer?
     private var streamSize = CGSize(width: 1280, height: 720)
     private var reconnectTask: Task<Void, Never>?
+    /// Device we muted for the cast, so only that one gets unmuted — and only if the user hasn't unmuted it themselves.
+    private var mutedDevice: AudioDeviceID?
     /// Total budget for reconnecting after a network drop. Reset whenever the TV confirms it's still playing.
     private var reconnectDeadline: Date?
 
@@ -249,6 +252,7 @@ final class AppModel: ObservableObject {
             }
             try Task.checkCancellation()
 
+            if includeAudio, !testPattern { muteSystemAudio() }
             phase = .casting
             status = castingStatus(for: device, testPattern: testPattern)
         } catch {
@@ -397,7 +401,26 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // The cast streams the Mac's audio to the TV, so playing it locally too would echo
+    // with the stream's delay. Muted here, restored in shutDown — including failure paths.
+    private func muteSystemAudio() {
+        guard let device = SystemMute.defaultOutputDevice(),
+              SystemMute.isMuted(device: device) == false else { return }
+        SystemMute.setMuted(true, device: device)
+        mutedDevice = device
+    }
+
+    private func restoreSystemAudio() {
+        guard let device = mutedDevice else { return }
+        mutedDevice = nil
+        // Only unmute if it's still muted: if the user unmuted mid-cast, that was their choice.
+        if SystemMute.isMuted(device: device) == true {
+            SystemMute.setMuted(false, device: device)
+        }
+    }
+
     private func shutDown(stopTV: Bool, completion: @escaping () -> Void = {}) {
+        restoreSystemAudio()
         castTask?.cancel()
         castTask = nil
         reconnectTask?.cancel()
