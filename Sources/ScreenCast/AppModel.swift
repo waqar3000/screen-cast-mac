@@ -5,6 +5,7 @@ import ScreenCaptureKit
 enum AppError: LocalizedError {
     case screenRecordingPermission
     case noDisplay
+    case noWindow
     case virtualDisplayFailed
 
     var errorDescription: String? {
@@ -13,6 +14,8 @@ enum AppError: LocalizedError {
             "Screen Cast needs permission to record your screen. Turn it on in Privacy & Security › Screen & System Audio Recording (if it isn't listed, click + and add it), then quit and reopen the app."
         case .noDisplay:
             "Couldn't find a screen to cast."
+        case .noWindow:
+            "Couldn't find the window to cast. Pick another one."
         case .virtualDisplayFailed:
             "macOS didn't create the second display for the TV. Try Mirror instead."
         }
@@ -26,6 +29,8 @@ final class AppModel: ObservableObject {
     enum Mode: String {
         /// Show what's on one of the Mac's screens.
         case mirror
+        /// Show one window, wherever it is.
+        case window
         /// Add the TV as an extra display that windows can be dragged onto.
         case extend
     }
@@ -89,14 +94,31 @@ final class AppModel: ObservableObject {
         let name: String
     }
 
+    struct WindowInfo: Identifiable, Hashable {
+        let id: CGWindowID
+        let appName: String
+        let title: String
+
+        var label: String {
+            title.isEmpty ? appName : "\(appName) — \(title)"
+        }
+    }
+
     @Published private(set) var devices: [CastDevice] = []
     @Published var selectedDeviceID: String? {
         didSet { if let selectedDeviceID { UserDefaults.standard.set(selectedDeviceID, forKey: "lastDeviceID") } }
     }
     @Published private(set) var displays: [Display] = []
     @Published var selectedDisplayID: CGDirectDisplayID?
+    @Published private(set) var windows: [WindowInfo] = []
+    @Published var selectedWindowID: CGWindowID? {
+        didSet { if let selectedWindowID { UserDefaults.standard.set(Int(selectedWindowID), forKey: "lastWindowID") } }
+    }
     @Published var mode = Mode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .mirror {
-        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "mode") }
+        didSet {
+            UserDefaults.standard.set(mode.rawValue, forKey: "mode")
+            if mode == .window { refreshWindows() }
+        }
     }
     @Published var tvResolution = TVResolution(rawValue: UserDefaults.standard.string(forKey: "tvResolution") ?? "") ?? .large {
         didSet {
@@ -179,6 +201,7 @@ final class AppModel: ObservableObject {
         do {
             var size = CGSize(width: 1280, height: 720)
             var capture: (display: SCDisplay, excludedApps: [SCRunningApplication])?
+            var captureWindow: SCWindow?
             if !testPattern {
                 guard CGPreflightScreenCaptureAccess() else {
                     // On macOS 15, asking ScreenCaptureKit is what shows the system prompt and adds the app
@@ -187,8 +210,18 @@ final class AppModel: ObservableObject {
                     CGRequestScreenCaptureAccess()
                     throw AppError.screenRecordingPermission
                 }
-                capture = mode == .extend ? try await makeTVDisplay(named: device.name) : try await chosenDisplay()
-                size = ScreenStreamer.outputSize(for: capture!.display)
+                switch mode {
+                case .extend:
+                    capture = try await makeTVDisplay(named: device.name)
+                    size = ScreenStreamer.outputSize(for: CGSize(width: capture!.display.width, height: capture!.display.height))
+                case .mirror:
+                    capture = try await chosenDisplay()
+                    size = ScreenStreamer.outputSize(for: CGSize(width: capture!.display.width, height: capture!.display.height))
+                case .window:
+                    let window = try await chosenWindow()
+                    captureWindow = window
+                    size = ScreenStreamer.outputSize(for: window.frame.size)
+                }
             }
 
             status = "Connecting to \(device.name)…"
@@ -211,7 +244,9 @@ final class AppModel: ObservableObject {
             try Task.checkCancellation()
             try session.start(answer: answer, receiverAddress: address)
 
-            if let capture {
+            if let captureWindow {
+                try await startCapture(of: captureWindow, into: session)
+            } else if let capture {
                 try await startCapture(of: capture.display, excluding: capture.excludedApps, into: session)
             } else {
                 let pattern = TestPattern(width: Int(size.width), height: Int(size.height))
@@ -238,6 +273,52 @@ final class AppModel: ObservableObject {
         streamer.onAudio = session.sendAudio
         streamer.onFailure = { [weak self] error in self?.captureStopped(error) }
         try await streamer.start(display: display, excluding: excludedApps, includeAudio: includeAudio)
+    }
+
+    private func startCapture(of window: SCWindow, into session: CastStreamingSession) async throws {
+        let streamer = ScreenStreamer()
+        stopSource = streamer.stop
+        streamer.onVideoFrame = session.sendVideoFrame
+        streamer.onAudio = session.sendAudio
+        streamer.onFailure = { [weak self] error in self?.captureStopped(error) }
+        try await streamer.start(window: window, includeAudio: includeAudio)
+    }
+
+    /// Windows the user can pick: normal on-screen windows of other apps, big enough to be worth casting.
+    static func castableWindows(_ windows: [SCWindow]) -> [SCWindow] {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        return windows.filter { window in
+            guard window.isOnScreen, window.windowLayer == 0,
+                  let app = window.owningApplication, app.processID != ownPID
+            else { return false }
+            return window.frame.width >= 64 && window.frame.height >= 64
+        }
+    }
+
+    /// The window picked for casting; falls back to the first available one if it's gone.
+    private func chosenWindow() async throws -> SCWindow {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let windows = Self.castableWindows(content.windows)
+        guard let window = windows.first(where: { $0.windowID == selectedWindowID }) ?? windows.first
+        else { throw AppError.noWindow }
+        return window
+    }
+
+    /// Reloads the list of windows the user can pick, keeping the current selection when possible.
+    func refreshWindows() {
+        Task {
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            else { return }
+            let list = Self.castableWindows(content.windows).map { window in
+                WindowInfo(id: window.windowID,
+                           appName: window.owningApplication?.applicationName ?? "Unknown",
+                           title: window.title ?? "")
+            }
+            windows = list
+            if let selectedWindowID, list.contains(where: { $0.id == selectedWindowID }) { return }
+            let lastUsed = CGWindowID(UserDefaults.standard.integer(forKey: "lastWindowID"))
+            selectedWindowID = list.first { $0.id == lastUsed }?.id ?? list.first?.id
+        }
     }
 
     /// The Mac screen picked for mirroring, leaving this app's window off the TV.
@@ -336,6 +417,9 @@ final class AppModel: ObservableObject {
         // Stopping from the screen-sharing item in the menu bar is a normal way to end.
         if error.domain == SCStreamErrorDomain, error.code == SCStreamError.Code.userStopped.rawValue {
             stopCasting()
+        } else if mode == .window {
+            // With window capture, the commonest cause is the window being closed mid-cast.
+            fail(AppError.noWindow)
         } else {
             fail(error)
         }
