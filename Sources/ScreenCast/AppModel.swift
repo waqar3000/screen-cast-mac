@@ -214,6 +214,7 @@ final class AppModel: ObservableObject {
                     // to the list in Settings; CGRequestScreenCaptureAccess alone no longer does.
                     _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                     CGRequestScreenCaptureAccess()
+                    UserDefaults.standard.set(true, forKey: "screenCapturePrompted")
                     throw AppError.screenRecordingPermission
                 }
                 switch mode {
@@ -480,10 +481,10 @@ final class AppModel: ObservableObject {
     private func fail(_ error: Error) {
         guard phase == .starting || phase == .casting else { return }
         if isPermissionError(error) {
-            errorMessage = AppError.screenRecordingPermission.localizedDescription
+            errorMessage = permissionMessage
             showsPermissionHelp = true
         } else {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.userMessage(for: error)
         }
         phase = .idle
         status = ""
@@ -541,10 +542,31 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Plain-language version of whatever the failure was. CastError and AppError already speak
+    /// plainly; everything else (NWError POSIX codes, SCStream internals) must not leak through.
+    nonisolated static func userMessage(for error: Error) -> String {
+        if error is AppError || error is CastError { return error.localizedDescription }
+        let error = error as NSError
+        if error.domain == SCStreamErrorDomain {
+            return "macOS stopped the screen capture. Try casting again."
+        }
+        if error.domain == "NWError" || error.domain == NSPOSIXErrorDomain || error.domain == NSURLErrorDomain {
+            return "The TV can't be reached. Check that the Mac and the TV are on the same Wi-Fi."
+        }
+        return "Casting failed unexpectedly. Try again."
+    }
+
     private func isPermissionError(_ error: Error) -> Bool {
         if case AppError.screenRecordingPermission = error { return true }
         let error = error as NSError
         return error.domain == SCStreamErrorDomain && error.code == SCStreamError.Code.userDeclined.rawValue
+    }
+
+    private var permissionMessage: String {
+        if UserDefaults.standard.bool(forKey: "screenCapturePrompted") {
+            return AppError.screenRecordingPermission.localizedDescription
+        }
+        return "macOS will ask permission to record your screen. Click Allow, then quit and reopen Screen Cast."
     }
 
     func openScreenRecordingSettings() {
