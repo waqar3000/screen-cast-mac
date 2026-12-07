@@ -59,6 +59,7 @@ struct ContentView: View {
                 Text("Use TV as")
                 Picker("Use TV as", selection: $model.mode) {
                     Text("Mirror").tag(AppModel.Mode.mirror)
+                    Text("Window").tag(AppModel.Mode.window)
                     Text("Second display").tag(AppModel.Mode.extend)
                 }
                 .pickerStyle(.segmented)
@@ -76,6 +77,26 @@ struct ContentView: View {
                     }
                     .labelsHidden()
                     .fixedSize()
+                }
+            }
+            if model.mode == .window {
+                GridRow {
+                    Text("Window")
+                    HStack(spacing: 8) {
+                        Picker("Window", selection: $model.selectedWindowID) {
+                            ForEach(model.windows) { window in
+                                Text(window.label).tag(Optional(window.id))
+                            }
+                        }
+                        .labelsHidden()
+                        .disabled(model.isActive)
+                        Button { model.refreshWindows() } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Reload the window list")
+                        .disabled(model.isActive)
+                    }
                 }
             }
             GridRow {
@@ -121,7 +142,7 @@ struct ContentView: View {
         .tint(model.isActive ? .red : .accentColor)
         .controlSize(.large)
         .keyboardShortcut(.defaultAction)
-        .disabled(model.isActive ? model.phase == .stopping : model.selectedDeviceID == nil)
+        .disabled(model.isActive ? model.phase == .stopping : model.selectedDeviceID == nil || (model.mode == .window && model.selectedWindowID == nil))
     }
 
     @ViewBuilder
@@ -155,6 +176,9 @@ struct ContentView: View {
         }
         if model.mode == .extend {
             return "The TV joins your Mac as an extra monitor. Drag windows onto it, and arrange it in System Settings › Displays."
+        }
+        if model.mode == .window {
+            return "The TV shows one window, wherever you move it. Sound comes from the window's whole app, not just that window."
         }
         return "If the picture stutters, choose a longer delay. A TV's game mode cuts its own lag too."
     }

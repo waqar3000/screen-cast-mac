@@ -22,7 +22,19 @@ final class ScreenStreamer: NSObject, @unchecked Sendable {  // state is confine
 
     /// Starts capturing `display`, leaving out the windows of `excludedApps`.
     func start(display: SCDisplay, excluding excludedApps: [SCRunningApplication], includeAudio: Bool) async throws {
-        let size = Self.outputSize(for: display)
+        let size = Self.outputSize(for: CGSize(width: display.width, height: display.height))
+        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        try await start(filter: filter, size: size, includeAudio: includeAudio)
+    }
+
+    /// Starts capturing a single window wherever it is, following it across displays.
+    func start(window: SCWindow, includeAudio: Bool) async throws {
+        let size = Self.outputSize(for: window.frame.size)
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        try await start(filter: filter, size: size, includeAudio: includeAudio)
+    }
+
+    private func start(filter: SCContentFilter, size: CGSize, includeAudio: Bool) async throws {
         let config = SCStreamConfiguration()
         config.width = Int(size.width)
         config.height = Int(size.height)
@@ -38,7 +50,6 @@ final class ScreenStreamer: NSObject, @unchecked Sendable {  // state is confine
             config.excludesCurrentProcessAudio = true
         }
 
-        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if includeAudio {
@@ -58,11 +69,11 @@ final class ScreenStreamer: NSObject, @unchecked Sendable {  // state is confine
         queue.async { self.tearDown() }
     }
 
-    /// Fits the display inside 1080p, which every Chromecast can decode, keeping its shape.
-    static func outputSize(for display: SCDisplay) -> CGSize {
-        let width = Double(display.width), height = Double(display.height)
+    /// Fits a source size inside 1080p, which every Chromecast can decode, keeping its shape.
+    static func outputSize(for size: CGSize) -> CGSize {
+        let width = Double(size.width), height = Double(size.height)
         let scale = min(1920 / width, 1080 / height)
-        let even = { (value: Double) in Double(Int(value * scale) / 2 * 2) }  // H.264 wants even sizes
+        let even = { (value: Double) in max(2, Double(Int(value * scale) / 2 * 2)) }  // H.264 wants even sizes
         return CGSize(width: even(width), height: even(height))
     }
 
