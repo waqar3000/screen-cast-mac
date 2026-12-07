@@ -19,6 +19,32 @@ enum CastError: LocalizedError {
     }
 }
 
+/// Why a cast session ended on the TV's side.
+enum SessionEndReason {
+    /// The network path to the TV broke: worth trying to reconnect.
+    case networkLost
+    /// The receiver closed the connection itself.
+    case closedByReceiver
+    /// Someone stopped the cast from the TV or another device: intentional, don't reconnect.
+    case stoppedRemotely
+
+    var message: String {
+        switch self {
+        case .networkLost: "Lost the connection to the TV."
+        case .closedByReceiver: "The TV closed the cast."
+        case .stoppedRemotely: "Casting was stopped from the TV."
+        }
+    }
+
+    /// Only an intentional stop is final; anything the network or the receiver did is worth retrying.
+    var isReconnectable: Bool {
+        switch self {
+        case .networkLost, .closedByReceiver: true
+        case .stoppedRemotely: false
+        }
+    }
+}
+
 /// Speaks the Cast V2 control protocol to one Chromecast: TLS on port 8009, carrying
 /// length-prefixed `CastMessage` frames whose payloads are JSON.
 ///
@@ -35,7 +61,7 @@ final class CastClient: @unchecked Sendable {  // state is confined to `queue`
     }
 
     /// The TV ended the session on its own (stopped from the remote, another phone cast, Wi-Fi dropped…).
-    var onSessionEnded: ((_ reason: String) -> Void)?
+    var onSessionEnded: ((_ reason: SessionEndReason) -> Void)?
 
     private let senderID = "sender-0"
     private let receiverID = "receiver-0"
@@ -179,7 +205,7 @@ final class CastClient: @unchecked Sendable {  // state is confined to `queue`
             continuation.resume(throwing: error)
         }
         close(with: error)
-        if hadSession { notifySessionEnded("Lost the connection to the TV.") }
+        if hadSession { notifySessionEnded(.networkLost) }
     }
 
     private func close(with error: Error) {
@@ -195,7 +221,7 @@ final class CastClient: @unchecked Sendable {  // state is confined to `queue`
         waiting.values.forEach { $0.resume(throwing: error) }
     }
 
-    private func notifySessionEnded(_ reason: String) {
+    private func notifySessionEnded(_ reason: SessionEndReason) {
         DispatchQueue.main.async { self.onSessionEnded?(reason) }
     }
 
@@ -268,14 +294,14 @@ final class CastClient: @unchecked Sendable {  // state is confined to `queue`
 
         case (Namespace.connection, "CLOSE") where message.sourceID == transportID:
             close(with: CastError.disconnected)
-            notifySessionEnded("The TV closed the cast.")
+            notifySessionEnded(.closedByReceiver)
 
         case (Namespace.receiver, "RECEIVER_STATUS") where replyID == 0:
             // Unprompted status: if our session is gone, someone stopped it from the TV or another device.
             let apps = (json["status"] as? [String: Any])?["applications"] as? [[String: Any]] ?? []
             if let sessionID, !apps.contains(where: { $0["sessionId"] as? String == sessionID }) {
                 close(with: CastError.disconnected)
-                notifySessionEnded("Casting was stopped from the TV.")
+                notifySessionEnded(.stoppedRemotely)
             }
 
         default:

@@ -147,6 +147,12 @@ final class AppModel: ObservableObject {
     private var stopSource: (() -> Void)?
     private var virtualDisplay: VirtualDisplay?
     private var resizeTask: Task<Void, Never>?
+    private var activeDevice: CastDevice?
+    private var activeStreamer: ScreenStreamer?
+    private var streamSize = CGSize(width: 1280, height: 720)
+    private var reconnectTask: Task<Void, Never>?
+    /// Total budget for reconnecting after a network drop. Reset whenever the TV confirms it's still playing.
+    private var reconnectDeadline: Date?
 
     init() {
         browser.onChange = { [weak self] devices in self?.devicesChanged(devices) }
@@ -224,25 +230,10 @@ final class AppModel: ObservableObject {
                 }
             }
 
-            status = "Connecting to \(device.name)…"
-            let client = CastClient(endpoint: device.endpoint)
-            self.client = client
-            client.onSessionEnded = { [weak self] reason in self?.sessionEnded(reason) }
-            let address = try await client.connect()
-            try Task.checkCancellation()
-            try await client.launch(appID: CastClient.mirroringAppID)
-            try Task.checkCancellation()
-
-            status = "Starting the stream…"
-            let session = try CastStreamingSession(configuration: .init(
-                width: Int(size.width), height: Int(size.height),
-                frameRate: ScreenStreamer.frameRate, includeAudio: includeAudio, targetDelay: delay.rawValue))
-            self.session = session
-            session.onFailure = { [weak self] error in self?.fail(error) }
-            session.onStatistics = { [weak self] statistics in self?.statisticsChanged(statistics) }
-            let answer = try await client.negotiate(offer: session.offer)
-            try Task.checkCancellation()
-            try session.start(answer: answer, receiverAddress: address)
+            activeDevice = device
+            streamSize = size
+            try await connectAndStream(to: device, size: size)
+            guard let session else { throw CastError.disconnected }
 
             if let captureWindow {
                 try await startCapture(of: captureWindow, into: session)
@@ -258,16 +249,50 @@ final class AppModel: ObservableObject {
             try Task.checkCancellation()
 
             phase = .casting
-            status = mode == .extend && !testPattern ? "\(device.name) is your second display" : "Casting to \(device.name)"
+            status = castingStatus(for: device, testPattern: testPattern)
         } catch {
             guard !Task.isCancelled else { return }
             fail(error)
         }
     }
 
+    private func castingStatus(for device: CastDevice, testPattern: Bool) -> String {
+        mode == .extend && !testPattern ? "\(device.name) is your second display" : "Casting to \(device.name)"
+    }
+
+    /// Opens the control channel, launches the mirroring receiver and negotiates the streams.
+    private func connectAndStream(to device: CastDevice, size: CGSize) async throws {
+        status = "Connecting to \(device.name)…"
+        let client = CastClient(endpoint: device.endpoint)
+        self.client = client
+        client.onSessionEnded = { [weak self] reason in self?.sessionEnded(reason) }
+        let address = try await client.connect()
+        try Task.checkCancellation()
+        try await client.launch(appID: CastClient.mirroringAppID)
+        try Task.checkCancellation()
+
+        status = "Starting the stream…"
+        let session = try CastStreamingSession(configuration: .init(
+            width: Int(size.width), height: Int(size.height),
+            frameRate: ScreenStreamer.frameRate, includeAudio: includeAudio, targetDelay: delay.rawValue))
+        self.session = session
+        session.onFailure = { [weak self] error in self?.streamFailed(error) }
+        session.onStatistics = { [weak self] statistics in self?.statisticsChanged(statistics) }
+        let answer = try await client.negotiate(offer: session.offer)
+        try Task.checkCancellation()
+        try session.start(answer: answer, receiverAddress: address)
+    }
+
+    /// Points the running capture at a fresh streaming session after a reconnect.
+    private func rewireCapture(into session: CastStreamingSession) {
+        activeStreamer?.onVideoFrame = session.sendVideoFrame
+        activeStreamer?.onAudio = session.sendAudio
+    }
+
     private func startCapture(of display: SCDisplay, excluding excludedApps: [SCRunningApplication],
                               into session: CastStreamingSession) async throws {
         let streamer = ScreenStreamer()
+        activeStreamer = streamer
         stopSource = streamer.stop
         streamer.onVideoFrame = session.sendVideoFrame
         streamer.onAudio = session.sendAudio
@@ -277,6 +302,7 @@ final class AppModel: ObservableObject {
 
     private func startCapture(of window: SCWindow, into session: CastStreamingSession) async throws {
         let streamer = ScreenStreamer()
+        activeStreamer = streamer
         stopSource = streamer.stop
         streamer.onVideoFrame = session.sendVideoFrame
         streamer.onAudio = session.sendAudio
@@ -373,8 +399,13 @@ final class AppModel: ObservableObject {
     private func shutDown(stopTV: Bool, completion: @escaping () -> Void = {}) {
         castTask?.cancel()
         castTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectDeadline = nil
         stopSource?()
         stopSource = nil
+        activeStreamer = nil
+        activeDevice = nil
         session?.stop()
         session = nil
         statistics = nil
@@ -391,6 +422,61 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The media stream broke while casting. Network-class failures get a reconnect attempt;
+    /// anything else (or a reconnect budget that's run out) is a plain failure.
+    private func streamFailed(_ error: Error) {
+        beginReconnect(error)
+    }
+
+    /// Tears down only the Cast side and rebuilds it with backoff, keeping the capture alive so
+    /// the picture resumes where it was. Never reconnects on an intentional stop — those don't
+    /// reach here, they end the cast in `sessionEnded` or `stopCasting`.
+    private func beginReconnect(_ error: Error) {
+        guard phase == .casting, let device = activeDevice, activeStreamer != nil else {
+            fail(error)
+            return
+        }
+        if reconnectDeadline == nil {
+            reconnectDeadline = Date().addingTimeInterval(20)
+        }
+        guard let deadline = reconnectDeadline, Date() < deadline else {
+            fail(error)
+            return
+        }
+        session?.stop()
+        session = nil
+        client?.stop()
+        client = nil
+        statistics = nil
+        status = "Reconnecting to \(device.name)…"
+        scheduleReconnect(device)
+    }
+
+    private func scheduleReconnect(_ device: CastDevice, attempt: Int = 0) {
+        let delays: [TimeInterval] = [0, 2, 5, 10]
+        guard attempt < delays.count, let deadline = reconnectDeadline, Date() < deadline else {
+            fail(CastError.disconnected)
+            return
+        }
+        reconnectTask?.cancel()  // two failures landing together must not start parallel reconnects
+        reconnectTask = Task { [weak self] in
+            let backoff = delays[attempt]
+            if backoff > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
+            }
+            guard let self, !Task.isCancelled, phase == .casting else { return }
+            do {
+                try await connectAndStream(to: device, size: streamSize)
+                guard !Task.isCancelled, phase == .casting, let session = self.session else { return }
+                rewireCapture(into: session)
+                status = castingStatus(for: device, testPattern: false)
+            } catch {
+                guard !Task.isCancelled else { return }
+                scheduleReconnect(device, attempt: attempt + 1)
+            }
+        }
+    }
+
     private func fail(_ error: Error) {
         guard phase == .starting || phase == .casting else { return }
         if isPermissionError(error) {
@@ -404,12 +490,17 @@ final class AppModel: ObservableObject {
         shutDown(stopTV: true)
     }
 
-    private func sessionEnded(_ reason: String) {
+    private func sessionEnded(_ reason: SessionEndReason) {
         guard phase == .starting || phase == .casting else { return }
-        errorMessage = reason
-        phase = .idle
-        status = ""
-        shutDown(stopTV: false)
+        if reason.isReconnectable {
+            beginReconnect(CastError.disconnected)
+        } else {
+            // Someone ended the cast on purpose: respect it.
+            errorMessage = reason.message
+            phase = .idle
+            status = ""
+            shutDown(stopTV: false)
+        }
     }
 
     private func captureStopped(_ error: Error) {
@@ -438,6 +529,10 @@ final class AppModel: ObservableObject {
 
     private func statisticsChanged(_ statistics: CastStreamingSession.Statistics) {
         guard phase == .casting else { return }
+        // A round trip means the TV's feedback is really arriving: the reconnect budget has done its job.
+        // (Statistics fire every second even without feedback, so resetting on their mere arrival
+        // would loop forever when TLS works but UDP is blocked.)
+        if statistics.roundTrip != nil { reconnectDeadline = nil }
         self.statistics = statistics
         if let interface = CWWiFiClient.shared().interface(), interface.transmitRate() > 0 {
             wifi = WiFiLink(rate: Int(interface.transmitRate()), signal: interface.rssiValue())
